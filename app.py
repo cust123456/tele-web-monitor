@@ -5,6 +5,7 @@ import os
 import ssl
 import time
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 from urllib.parse import urlparse
 
 import httpx
@@ -34,6 +35,7 @@ ALLOWED_CHAT_IDS = [
 
 REQUEST_TIMEOUT = 12.0  # Timeout mỗi request (giây)
 REDIS_DATA_KEY = "tele_web_monitor_data"
+LOCK_KEY = "tele_web_monitor_cron_lock"
 VN_TZ = timezone(timedelta(hours=7))
 
 HEADERS = {
@@ -76,7 +78,13 @@ async def load_data() -> dict:
                 data = json.loads(raw)
                 data.setdefault("chat_id", None)
                 data.setdefault("urls", [])
-                data.setdefault("proxies", default_data()["proxies"])
+                data["proxies"] = {
+                    **default_data()["proxies"],
+                    **data.get("proxies", {}),
+                }
+                for name, value in default_data()["proxies"].items():
+                    if data["proxies"].get(name) == "":
+                        data["proxies"][name] = value
                 return data
     except Exception as e:
         print(f"[Redis Load Error] {e}")
@@ -99,13 +107,30 @@ async def save_data(data: dict) -> bool:
         return False
 
 
+async def redis_command(*args: str | int) -> object | None:
+    if not REDIS_URL or not REDIS_TOKEN:
+        raise RuntimeError("Upstash Redis is not configured")
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.post(
+            REDIS_URL,
+            headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
+            json=list(args),
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, dict) or payload.get("error"):
+            raise RuntimeError(f"Redis command failed: {payload}")
+        return payload.get("result")
+
+
 def is_authorized(chat_id: int) -> bool:
     if not ALLOWED_CHAT_IDS:
         return True
     return chat_id in ALLOWED_CHAT_IDS
 
 
-def mask_proxy(proxy_url: str) -> str:
+def mask_proxy(proxy_url: str | None) -> str:
     if not proxy_url:
         return "Chưa cấu hình"
     try:
@@ -230,18 +255,22 @@ async def check_one_isp(url: str, isp_name: str, proxy_url: str | None) -> dict:
         }
 
 
-async def run_full_check(data: dict) -> list[str]:
+async def _collect_check_report(
+    data: dict,
+) -> tuple[list[str], dict[str, tuple[str, str]]]:
     urls = data.get("urls", [])
     proxies = data.get("proxies", {})
 
     active_isps = {k: v for k, v in proxies.items() if v and v.strip()}
+    has_configured_proxy = bool(active_isps)
     if not active_isps:
         active_isps = {"Direct (IP Vercel)": None}
 
     now_str = datetime.now(VN_TZ).strftime("%H:%M:%S %d/%m/%Y")
+    report: dict[str, tuple[str, str]] = {}
 
     # Chạy song song toàn bộ (URL x Nhà mạng) để xong trong vài giây
-    async def check_url_all_isps(url: str) -> str:
+    async def check_url_all_isps(url: str) -> tuple[str, str, str, str]:
         tasks = [
             check_one_isp(url, isp_name, proxy_url)
             for isp_name, proxy_url in active_isps.items()
@@ -258,9 +287,15 @@ async def run_full_check(data: dict) -> list[str]:
             lines.append(
                 f"   {icon} <b>{html.escape(r['isp'])}:</b> {html.escape(r['detail'])}"
             )
-        return "\n".join(lines)
+        status = "unknown" if not has_configured_proxy else ("ok" if all_ok else "error")
+        detail = "; ".join(r["detail"] for r in results)
+        return url, status, "\n".join(lines), detail
 
-    blocks = await asyncio.gather(*(check_url_all_isps(u) for u in urls))
+    checks = await asyncio.gather(*(check_url_all_isps(u) for u in urls))
+    blocks = []
+    for url, status, block, detail in checks:
+        report[url] = (status, detail)
+        blocks.append(block)
 
     # Chia tin nhắn dưới 3800 ký tự tránh vượt giới hạn Telegram
     messages = []
@@ -272,7 +307,20 @@ async def run_full_check(data: dict) -> list[str]:
         else:
             current_msg += "\n\n" + block
     messages.append(current_msg)
+    return messages, report
+
+
+async def run_full_check(data: dict) -> list[str]:
+    messages, _ = await _collect_check_report(data)
     return messages
+
+
+async def scheduled_check(data: dict) -> dict[str, tuple[str, str]]:
+    messages, report = await _collect_check_report(data)
+    chat_id = data.get("chat_id")
+    for message in messages:
+        await send_tele(chat_id, message)
+    return report
 
 # ==================== XỬ LÝ LỆNH TELEGRAM ====================
 async def handle_command(chat_id: int, text: str) -> None:
@@ -404,7 +452,7 @@ async def handle_command(chat_id: int, text: str) -> None:
         data = await load_data()
 
         if proxy_val.lower() in ("off", "none", "del", "xoa"):
-            data["proxies"].pop(isp_name, None)
+            data["proxies"][isp_name] = None
             await save_data(data)
             await send_tele(chat_id, f"🗑 Đã tắt/xóa proxy của <b>{html.escape(isp_name)}</b>.")
             return
@@ -421,12 +469,15 @@ async def handle_command(chat_id: int, text: str) -> None:
 
     elif cmd == "/proxies":
         data = await load_data()
-        proxies = data.get("proxies", {})
+        proxies = {**default_data()["proxies"], **data.get("proxies", {})}
+        for name, value in default_data()["proxies"].items():
+            if proxies.get(name) == "":
+                proxies[name] = value
         lines = ["🌐 <b>CẤU HÌNH PROXY NHÀ MẠNG:</b>\n"]
         for isp, p in proxies.items():
             status = "🟢" if p else "⚪"
             lines.append(f"{status} <b>{html.escape(isp)}:</b> <code>{html.escape(mask_proxy(p))}</code>")
-        lines.append("\n<i>(Nếu tất cả đều chưa cấu hình, bot sẽ check bằng IP server Vercel)</i>")
+        lines.append("\n<i>(Cần ít nhất một proxy có IP ra tại Việt Nam để xác minh trạng thái web)</i>")
         await send_tele(chat_id, "\n".join(lines))
 
 # ==================== CÁC ROUTE API TRÊN VERCEL ====================
@@ -479,11 +530,24 @@ async def cron_check(request: Request, secret: str = Query(default="")):
     if not chat_id or not urls:
         return {"status": "skipped", "reason": "Chưa cấu hình chat_id (/start) hoặc danh sách URL trống"}
 
-    messages = await run_full_check(data)
-    for m in messages:
-        await send_tele(chat_id, m)
+    lock_token = uuid4().hex
+    if not await redis_command("SET", LOCK_KEY, lock_token, "NX", "EX", 300):
+        return {"status": "skipped", "reason": "Một đợt kiểm tra đang chạy"}
 
-    return {"status": "ok", "checked_urls": len(urls)}
+    try:
+        async with asyncio.timeout(270):
+            report = await scheduled_check(data)
+        return {
+            "status": "ok",
+            "checked_urls": len(report),
+            "unverified_urls": sum(status == "unknown" for status, _ in report.values()),
+        }
+    finally:
+        await redis_command(
+            "EVAL",
+            "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0",
+            1, LOCK_KEY, lock_token,
+        )
 
 
 @app.get("/api/set-webhook")
