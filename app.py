@@ -1,5 +1,6 @@
 import asyncio
 import html
+from hmac import compare_digest
 import json
 import os
 import ssl
@@ -27,11 +28,9 @@ REDIS_TOKEN = (
     or ""
 ).strip()
 
-# Tùy chọn: Giới hạn Chat ID được phép dùng bot (VD: "12345678,-100999999")
-ALLOWED_RAW = os.environ.get("ALLOWED_CHAT_IDS", "").strip()
-ALLOWED_CHAT_IDS = [
-    int(x.strip()) for x in ALLOWED_RAW.split(",") if x.strip().lstrip("-").isdigit()
-]
+# Telegram User ID của chủ bot. Thiếu cấu hình thì khóa các lệnh.
+OWNER_RAW = os.environ.get("OWNER_USER_ID", "").strip()
+OWNER_USER_ID = int(OWNER_RAW) if OWNER_RAW.isascii() and OWNER_RAW.isdecimal() else 0
 
 REQUEST_TIMEOUT = 12.0  # Timeout mỗi request (giây)
 REDIS_DATA_KEY = "tele_web_monitor_data"
@@ -124,10 +123,8 @@ async def redis_command(*args: str | int) -> object | None:
         return payload.get("result")
 
 
-def is_authorized(chat_id: int) -> bool:
-    if not ALLOWED_CHAT_IDS:
-        return True
-    return chat_id in ALLOWED_CHAT_IDS
+def is_authorized(user_id: int) -> bool:
+    return OWNER_USER_ID > 0 and compare_digest(str(user_id), str(OWNER_USER_ID))
 
 
 def mask_proxy(proxy_url: str | None) -> str:
@@ -323,8 +320,8 @@ async def scheduled_check(data: dict) -> dict[str, tuple[str, str]]:
     return report
 
 # ==================== XỬ LÝ LỆNH TELEGRAM ====================
-async def handle_command(chat_id: int, text: str) -> None:
-    if not is_authorized(chat_id):
+async def handle_command(chat_id: int, user_id: int, text: str) -> None:
+    if not is_authorized(user_id):
         await send_tele(chat_id, "⛔ Bạn không có quyền sử dụng bot này.")
         return
 
@@ -507,9 +504,11 @@ async def telegram_webhook(request: Request):
     text = msg.get("text", "")
     chat = msg.get("chat") or {}
     chat_id = chat.get("id")
+    sender = msg.get("from") or {}
+    user_id = sender.get("id")
 
-    if chat_id and text.startswith("/"):
-        await handle_command(chat_id, text)
+    if chat_id and isinstance(user_id, int) and not isinstance(user_id, bool) and text.startswith("/"):
+        await handle_command(chat_id, user_id, text)
 
     return {"ok": True}
 
